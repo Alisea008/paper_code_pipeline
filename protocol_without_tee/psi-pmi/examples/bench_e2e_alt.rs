@@ -22,7 +22,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 
-use psi_pmi::psi::{run_e2e_pasta_alt, DataOwnerInput, E2eConfig, E2eResultAlt};
+use psi_pmi::psi::{run_e2e_pasta_alt, run_e2e_pasta_cmux, DataOwnerInput, E2eConfig, E2eResultAlt};
 use transieve::cipher::bfv::pasta::PASTA3;
 
 // Benchmark configuration parsed from CLI arguments
@@ -38,6 +38,7 @@ struct BenchConfig {
     overlap: usize,
     out: PathBuf,
     append: bool,
+    cmux: bool,
 }
 
 impl Default for BenchConfig {
@@ -53,6 +54,7 @@ impl Default for BenchConfig {
             overlap: 0,
             out: PathBuf::from("bench_alg2.csv"),
             append: false,
+            cmux: false,
         }
     }
 }
@@ -73,6 +75,7 @@ fn print_usage(prog: &str) {
            --overlap <O>  Shared elements (default: set_size/3)\n\
            --out <PATH>   CSV output (default: bench_alg2.csv)\n\
            --append       Append to existing CSV\n\
+           --cmux         Homomorphic lookup (needs patched Transieve)\n\
            --help, -h     Show this help\n\
          \n\
          Multi-block: n_bits and index matrix are split into blocks of PASTA3.t=128."
@@ -92,6 +95,7 @@ fn parse_args() -> BenchConfig {
         match arg.as_str() {
             "--help" | "-h" => { print_usage(&prog); process::exit(0); }
             "--append" => { cfg.append = true; }
+            "--cmux" => { cfg.cmux = true; }
             other => {
                 // Helper closure to consume the next argument as a value
                 let take = |i: &mut usize, name: &str| -> String {
@@ -171,10 +175,11 @@ fn write_run(w: &mut impl Write, run: usize, cfg: &BenchConfig, r: &E2eResultAlt
     let matched = r.false_positives == 0 && r.false_negatives == 0;
     writeln!(
         w,
-        "{run},{n},{u},{n_bits},{hash_k},{deg},{set_size},{overlap},bfv+pasta3-alt,\
+        "{run},{n},{u},{n_bits},{hash_k},{deg},{set_size},{overlap},{backend},\
          {nb},{na},{sigma},\
          {total:.6},{fhe:.6},{pack:.6},{sim:.6},{ot:.6},{trans:.6},{and:.6},{cmux:.6},\
          {exp},{found},{fp},{fn},{matched},{ct},{comm}",
+        backend = if cfg.cmux { "bfv+pasta3-alt-cmux" } else { "bfv+pasta3-alt" },
         n = cfg.n,
         u = cfg.u,
         n_bits = cfg.n_bits,
@@ -207,9 +212,10 @@ fn write_run(w: &mut impl Write, run: usize, cfg: &BenchConfig, r: &E2eResultAlt
 fn write_failed(w: &mut impl Write, run: usize, cfg: &BenchConfig) -> std::io::Result<()> {
     writeln!(
         w,
-        "{run},{n},{u},{n_bits},{hash_k},{deg},{set_size},{overlap},bfv+pasta3-alt,\
+        "{run},{n},{u},{n_bits},{hash_k},{deg},{set_size},{overlap},{backend},\
          FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,\
          FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED",
+        backend = if cfg.cmux { "bfv+pasta3-alt-cmux" } else { "bfv+pasta3-alt" },
         n = cfg.n,
         u = cfg.u,
         n_bits = cfg.n_bits,
@@ -305,7 +311,8 @@ fn main() -> anyhow::Result<()> {
             hash_k: cfg.hash_k,
             seeds: (0..cfg.u).map(|i| seed((i as u8).wrapping_add(1))).collect(),
         };
-        match run_e2e_pasta_alt(PASTA3, cfg.degree, &e2e_cfg, inputs) {
+        let runner = if cfg.cmux { run_e2e_pasta_cmux } else { run_e2e_pasta_alt };
+        match runner(PASTA3, cfg.degree, &e2e_cfg, inputs) {
             Ok(r) => {
                 write_run(&mut w, run, &cfg, &r)?;
                 w.flush()?;

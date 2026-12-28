@@ -46,6 +46,10 @@ pub trait PastaFhe {
     ) -> Result<Self::Ct>;
     // Evaluate the threshold "AND all" circuit over the given ciphertexts
     fn eval_and_all(&self, ctx: &Self::Ctx, cts: &[Self::Ct], n_parties: usize) -> Result<Self::Ct>;
+    // One-hot homomorphic lookup: see `PastaBfv::lookup_onehot`
+    fn lookup(&self, ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct], rows: usize) -> Result<Self::Ct>;
+    // Decrypt slot 0 of the first `rows` lanes
+    fn decrypt_rows(&self, ctx: &Self::Ctx, ct: &Self::Ct, rows: usize) -> Result<Vec<bool>>;
     // Decrypt the ciphertext into `num_bits` boolean bits
     fn decrypt_bits(&self, ctx: &Self::Ctx, ct: &Self::Ct, num_bits: usize) -> Result<Vec<bool>>;
 }
@@ -105,6 +109,14 @@ impl PastaFhe for TransievePasta {
         // Build an n-of-n threshold circuit and evaluate it over the ciphertexts
         let circuit = ThresholdCircuit::new(n_parties, n_parties);
         ctx.evaluate_sop(cts, &circuit)
+    }
+
+    fn lookup(&self, ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct], rows: usize) -> Result<Self::Ct> {
+        ctx.lookup_onehot(table, selector, rows)
+    }
+
+    fn decrypt_rows(&self, ctx: &Self::Ctx, ct: &Self::Ct, rows: usize) -> Result<Vec<bool>> {
+        ctx.decrypt_lane_bits(ct, &vec![1; rows])
     }
 
     fn decrypt_bits(&self, ctx: &Self::Ctx, ct: &Self::Ct, num_bits: usize) -> Result<Vec<bool>> {

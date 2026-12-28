@@ -115,6 +115,28 @@ pub fn run_e2e_pasta_alt(
     cfg: &E2eConfig,
     do_inputs: Vec<DataOwnerInput>,
 ) -> Result<E2eResultAlt> {
+    run(params, force_degree, cfg, do_inputs, false)
+}
+
+/// Same protocol with a real homomorphic lookup: S_1 never decrypts, DO_1
+/// decrypts only the m1*h result bits. The index matrix is one-hot, so it grows
+/// with `n_bits` instead of `log2(n_bits)`.
+pub fn run_e2e_pasta_cmux(
+    params: PastaParams,
+    force_degree: Option<usize>,
+    cfg: &E2eConfig,
+    do_inputs: Vec<DataOwnerInput>,
+) -> Result<E2eResultAlt> {
+    run(params, force_degree, cfg, do_inputs, true)
+}
+
+fn run(
+    params: PastaParams,
+    force_degree: Option<usize>,
+    cfg: &E2eConfig,
+    do_inputs: Vec<DataOwnerInput>,
+    cmux: bool,
+) -> Result<E2eResultAlt> {
     validate(cfg, &do_inputs)?;
     let n = do_inputs.len();
 
@@ -139,7 +161,14 @@ pub fn run_e2e_pasta_alt(
     let bits_per_idx = index_width(cfg.n_bits);
     // Number of Pasta blocks needed to hold the whole filter
     let n_b = (cfg.n_bits + t - 1) / t;
-    let idx_bits_total = m1 * h * bits_per_idx;
+    // One-hot rows are padded to whole Pasta blocks
+    let idx_bits_total = if cmux {
+        (m1 * h)
+            .checked_mul(n_b * t)
+            .ok_or_else(|| Error::Invalid("one-hot matrix overflows usize".into()))?
+    } else {
+        m1 * h * bits_per_idx
+    };
     // Number of Pasta blocks needed to hold all index bits
     let n_a = (idx_bits_total + t - 1) / t;
 
@@ -154,7 +183,8 @@ pub fn run_e2e_pasta_alt(
 
     // --- FHE setup ---
     // SOP depth: ceil(log2(n)) levels are needed for the n-way AND
-    let sop_levels = (n as f64).log2().ceil() as usize;
+    // The homomorphic lookup needs one more multiplicative level
+    let sop_levels = (n as f64).log2().ceil() as usize + cmux as usize;
     if let Some(d) = force_degree {
         if !is_128_bit_secure(params, d, sop_levels) {
             eprintln!("[psi-alt] WARNING: degree {d} is NOT 128-bit secure for this modulus chain; testing only");
@@ -213,14 +243,18 @@ pub fn run_e2e_pasta_alt(
                 .iter()
                 .flat_map(|x| hashes.get(hu).positions(x, cfg.n_bits))
                 .collect();
-            pasta_sim::enc_indices_multi_block(
-                &all_indices,
-                bits_per_idx,
-                &do_inputs[0].k_sym,
-                derive_nonce(&sid, NonceDomain::Index, hu),
-                params,
-            )
-            .concat()
+            let nonce = derive_nonce(&sid, NonceDomain::Index, hu);
+            let k_sym = &do_inputs[0].k_sym;
+            if cmux {
+                let row = n_b * t;
+                let mut onehot = vec![0u8; idx_bits_total];
+                for (i, p) in all_indices.iter().enumerate() {
+                    onehot[i * row + p] = 1;
+                }
+                pasta_sim::enc_multi_block(&onehot, k_sym, nonce, params).concat()
+            } else {
+                pasta_sim::enc_indices_multi_block(&all_indices, bits_per_idx, k_sym, nonce, params).concat()
+            }
         })
         .collect();
     let t_sim_enc = t0.elapsed().as_secs_f64();
@@ -287,93 +321,140 @@ pub fn run_e2e_pasta_alt(
     let mut t_cmux_sim = 0.0f64;
     // Serialised size of the aggregated filter ciphertexts (sum over groups)
     let mut ct_size_bytes = 0usize;
+    // cmux mode only: size of the lookup results E_R
+    let mut result_size_bytes = 0usize;
 
-    // ---- filters: slot-wise AND across DOs, then plaintext bits (simulated CMUX) ----
-    if m_sigmas.iter().any(|m| m.len() != n_b * block_bytes) || m_a_sigma.len() != n_a * block_bytes {
-        return Err(Error::Protocol("unexpected OT message length".into()));
-    }
     let nonce_b = derive_nonce(&sid, NonceDomain::Filter, sigma);
-    let mut b_bits_all: Vec<bool> = Vec::with_capacity(n_b * t);
-    for g in 0..n_groups_b {
-        let b0 = g * lanes;
-        let b1 = ((g + 1) * lanes).min(n_b);
-        // Global block IDs for this group
-        let ids: Vec<u64> = (b0..b1).map(|b| b as u64).collect();
-
+    let nonce_a = derive_nonce(&sid, NonceDomain::Index, sigma);
+    let block_words = |msg: &[u8], b: usize| pasta_sim::bytes_to_words(&msg[b * block_bytes..(b + 1) * block_bytes]);
+    // Groups run in batches of one per thread, which bounds memory
+    let batch = rayon::current_num_threads().max(1);
+    // AND over all DOs of the given filter blocks, one block per lane
+    let filter_ct = |ids: &[u64]| -> Result<(Vec<Ciphertext>, f64)> {
         let t0 = Instant::now();
-        // Transcipher every DO's filter blocks for this group
         let cts: Vec<Ciphertext> = (0..n)
             .into_par_iter()
             .map(|a| {
-                let words: Vec<Vec<u64>> = (b0..b1)
-                    .map(|b| pasta_sim::bytes_to_words(&m_sigmas[a][b * block_bytes..(b + 1) * block_bytes]))
-                    .collect();
-                fhe.transcipher(&ctx, &per_do_keys[a], nonce_b, &ids, &words)
+                let words: Vec<Vec<u64>> = ids.iter().map(|&b| block_words(&m_sigmas[a], b as usize)).collect();
+                fhe.transcipher(&ctx, &per_do_keys[a], nonce_b, ids, &words)
             })
             .collect::<std::result::Result<_, _>>()?;
-        t_transcipher += t0.elapsed().as_secs_f64();
+        Ok((cts, t0.elapsed().as_secs_f64()))
+    };
+    let index_ct = |ids: &[u64]| -> Result<Ciphertext> {
+        let words: Vec<Vec<u64>> = ids.iter().map(|&b| block_words(&m_a_sigma, b as usize)).collect();
+        Ok(fhe.transcipher(&ctx, &per_do_keys[0], nonce_a, ids, &words)?)
+    };
 
-        let t0 = Instant::now();
-        // FHE AND across all DOs
-        let e_b = fhe.eval_and_all(&ctx, &cts, n)?;
-        t_eval_and += t0.elapsed().as_secs_f64();
-        drop(cts);
-        ct_size_bytes += e_b.to_bytes().len();
-
-        let t0 = Instant::now();
-        // Decrypt the resulting bits for this group
-        b_bits_all.extend(fhe.decrypt_bits(&ctx, &e_b, (b1 - b0) * t)?);
-        t_cmux_sim += t0.elapsed().as_secs_f64();
-
-        eprintln!("[psi-alt] [filters] group {}/{} ({} blocks) done", g + 1, n_groups_b, b1 - b0);
-    }
-    b_bits_all.truncate(cfg.n_bits);
-
-    // ---- index matrix (only DO_1): transcipher + decrypt per group ----
-    let nonce_a = derive_nonce(&sid, NonceDomain::Index, sigma);
-    let mut a_bits_all: Vec<bool> = Vec::with_capacity(n_a * t);
-    for g in 0..n_groups_a {
-        let b0 = g * lanes;
-        let b1 = ((g + 1) * lanes).min(n_a);
-        // Global block IDs for this group
-        let ids: Vec<u64> = (b0..b1).map(|b| b as u64).collect();
-        let words: Vec<Vec<u64>> = (b0..b1)
-            .map(|b| pasta_sim::bytes_to_words(&m_a_sigma[b * block_bytes..(b + 1) * block_bytes]))
-            .collect();
-
-        let t0 = Instant::now();
-        let ct = fhe.transcipher(&ctx, &per_do_keys[0], nonce_a, &ids, &words)?;
-        t_transcipher += t0.elapsed().as_secs_f64();
-
-        let t0 = Instant::now();
-        a_bits_all.extend(fhe.decrypt_bits(&ctx, &ct, (b1 - b0) * t)?);
-        t_cmux_sim += t0.elapsed().as_secs_f64();
-
-        eprintln!("[psi-alt] [indices] group {}/{} ({} blocks) done", g + 1, n_groups_a, b1 - b0);
-    }
-    a_bits_all.truncate(idx_bits_total);
-
-    // ---- Simulated CMUX: plaintext lookup ----
-    let t0 = Instant::now();
-    // Reconstruct each index from its little-endian bit encoding
-    let mut indices: Vec<usize> = Vec::with_capacity(m1 * h);
-    for i in 0..m1 * h {
-        let mut idx = 0usize;
-        for k in 0..bits_per_idx {
-            idx |= (a_bits_all[i * bits_per_idx + k] as usize) << k;
+    let r_bits: Vec<bool> = if cmux {
+        // S_1: encrypted filter, each block replicated in every lane
+        let mut e_b = Vec::with_capacity(n_b);
+        for k in 0..n_b {
+            let (cts, secs) = filter_ct(&vec![k as u64; lanes])?;
+            t_transcipher += secs;
+            let t0 = Instant::now();
+            let c = fhe.eval_and_all(&ctx, &cts, n)?;
+            t_eval_and += t0.elapsed().as_secs_f64();
+            ct_size_bytes += c.to_bytes().len();
+            e_b.push(c);
         }
-        indices.push(idx);
-    }
-    // Look up each index in the decrypted filter bits
-    let mut r_bits: Vec<bool> = Vec::with_capacity(m1 * h);
-    for &idx in &indices {
-        // Out of range means corrupted decryption: fail instead of answering "absent"
-        let bit = b_bits_all
-            .get(idx)
-            .ok_or_else(|| Error::Protocol(format!("decrypted index {idx} out of range")))?;
-        r_bits.push(*bit);
-    }
-    t_cmux_sim += t0.elapsed().as_secs_f64();
+        // S_1: one row (element, hash) per lane
+        let mut bits = Vec::with_capacity(m1 * h);
+        for r0 in (0..m1 * h).step_by(lanes) {
+            let rows = lanes.min(m1 * h - r0);
+            let t0 = Instant::now();
+            let selector: Vec<Ciphertext> = (0..n_b)
+                .into_par_iter()
+                .map(|k| {
+                    let ids: Vec<u64> = (r0..r0 + rows).map(|r| (r * n_b + k) as u64).collect();
+                    index_ct(&ids)
+                })
+                .collect::<Result<_>>()?;
+            t_transcipher += t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            let e_r = fhe.lookup(&ctx, &e_b, &selector, rows)?;
+            t_cmux_sim += t0.elapsed().as_secs_f64();
+            result_size_bytes += e_r.to_bytes().len();
+            eprintln!("[psi-alt] [cmux] E_R bytes={} (E_B bytes={})", e_r.to_bytes().len(), e_b[0].to_bytes().len());
+            // DO_1: the only decryption
+            let t0 = Instant::now();
+            bits.extend(fhe.decrypt_rows(&ctx, &e_r, rows)?);
+            t_cmux_sim += t0.elapsed().as_secs_f64();
+            eprintln!("[psi-alt] [cmux] rows {}/{} done", r0 + rows, m1 * h);
+        }
+        bits
+    } else {
+        // Simulated CMUX: decrypt filter and indices, then look up in plaintext
+        let group_ids = |g: usize, total: usize| -> Vec<u64> {
+            (g * lanes..((g + 1) * lanes).min(total)).map(|b| b as u64).collect()
+        };
+        let mut b_bits_all: Vec<bool> = Vec::with_capacity(n_b * t);
+        for first in (0..n_groups_b).step_by(batch) {
+            let range = first..(first + batch).min(n_groups_b);
+            let t0 = Instant::now();
+            let groups: Vec<(usize, Vec<Ciphertext>)> = range
+                .into_par_iter()
+                .map(|g| {
+                    let ids = group_ids(g, n_b);
+                    filter_ct(&ids).map(|(cts, _)| (ids.len(), cts))
+                })
+                .collect::<Result<_>>()?;
+            t_transcipher += t0.elapsed().as_secs_f64();
+
+            let t0 = Instant::now();
+            let ands: Vec<(usize, Ciphertext)> = groups
+                .into_par_iter()
+                .map(|(len, cts)| fhe.eval_and_all(&ctx, &cts, n).map(|c| (len, c)))
+                .collect::<std::result::Result<_, _>>()?;
+            t_eval_and += t0.elapsed().as_secs_f64();
+
+            let t0 = Instant::now();
+            for (len, e_b) in &ands {
+                ct_size_bytes += e_b.to_bytes().len();
+                b_bits_all.extend(fhe.decrypt_bits(&ctx, e_b, len * t)?);
+            }
+            t_cmux_sim += t0.elapsed().as_secs_f64();
+            eprintln!("[psi-alt] [filters] groups {}/{} done", (first + batch).min(n_groups_b), n_groups_b);
+        }
+        b_bits_all.truncate(cfg.n_bits);
+
+        let mut a_bits_all: Vec<bool> = Vec::with_capacity(n_a * t);
+        for first in (0..n_groups_a).step_by(batch) {
+            let range = first..(first + batch).min(n_groups_a);
+            let t0 = Instant::now();
+            let cts: Vec<(usize, Ciphertext)> = range
+                .into_par_iter()
+                .map(|g| {
+                    let ids = group_ids(g, n_a);
+                    index_ct(&ids).map(|c| (ids.len(), c))
+                })
+                .collect::<Result<_>>()?;
+            t_transcipher += t0.elapsed().as_secs_f64();
+
+            let t0 = Instant::now();
+            for (len, ct) in &cts {
+                a_bits_all.extend(fhe.decrypt_bits(&ctx, ct, len * t)?);
+            }
+            t_cmux_sim += t0.elapsed().as_secs_f64();
+            eprintln!("[psi-alt] [indices] groups {}/{} done", (first + batch).min(n_groups_a), n_groups_a);
+        }
+        a_bits_all.truncate(idx_bits_total);
+
+        let t0 = Instant::now();
+        let mut bits = Vec::with_capacity(m1 * h);
+        for i in 0..m1 * h {
+            // Reconstruct each index from its little-endian bit encoding
+            let idx = (0..bits_per_idx)
+                .fold(0usize, |acc, k| acc | (a_bits_all[i * bits_per_idx + k] as usize) << k);
+            // Out of range means corrupted decryption: fail instead of answering "absent"
+            let bit = b_bits_all
+                .get(idx)
+                .ok_or_else(|| Error::Protocol(format!("decrypted index {idx} out of range")))?;
+            bits.push(*bit);
+        }
+        t_cmux_sim += t0.elapsed().as_secs_f64();
+        bits
+    };
 
     eprintln!(
         "[psi-alt] [transcipher] total {:.3} s | [eval_and] {:.3} s | [CMUX-sim] decrypt+{} lookup {:.3} s",
@@ -423,7 +504,9 @@ pub fn run_e2e_pasta_alt(
         + n * u * (m_b_len + tag_len)
         + ot_ctrl
         + u * (m_a_len + tag_len)
-        + n * ct_size_bytes; // S_a -> S_1 (index ciphertexts are transciphered at S_1)
+        // S_a -> S_1 (index ciphertexts are transciphered at S_1), then E_R in cmux mode
+        + n * ct_size_bytes
+        + result_size_bytes;
 
     let total_s = t_run.elapsed().as_secs_f64();
     eprintln!(

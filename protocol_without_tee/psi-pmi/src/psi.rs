@@ -183,8 +183,10 @@ fn run(
 
     // --- FHE setup ---
     // SOP depth: ceil(log2(n)) levels are needed for the n-way AND
-    // The homomorphic lookup needs one more multiplicative level
-    let sop_levels = (n as f64).log2().ceil() as usize + cmux as usize;
+    // In cmux mode the AND also takes a mask. The final product needs no extra level:
+    // it is only decrypted, and decrypt_rows fails if noise corrupts it
+    let factors = n + cmux as usize;
+    let sop_levels = (factors as f64).log2().ceil() as usize;
     if let Some(d) = force_degree {
         if !is_128_bit_secure(params, d, sop_levels) {
             eprintln!("[psi-alt] WARNING: degree {d} is NOT 128-bit secure for this modulus chain; testing only");
@@ -349,11 +351,14 @@ fn run(
     let r_bits: Vec<bool> = if cmux {
         // S_1: encrypted filter, each block replicated in every lane
         let mut e_b = Vec::with_capacity(n_b);
+        // Without it, unused slots would leak filter bits to DO_1
+        let mask = fhe.lane_mask(&ctx)?;
         for k in 0..n_b {
-            let (cts, secs) = filter_ct(&vec![k as u64; lanes])?;
+            let (mut cts, secs) = filter_ct(&vec![k as u64; lanes])?;
+            cts.push(mask.clone());
             t_transcipher += secs;
             let t0 = Instant::now();
-            let c = fhe.eval_and_all(&ctx, &cts, n)?;
+            let c = fhe.eval_and_all(&ctx, &cts, factors)?;
             t_eval_and += t0.elapsed().as_secs_f64();
             ct_size_bytes += c.to_bytes().len();
             e_b.push(c);
@@ -366,13 +371,17 @@ fn run(
             let selector: Vec<Ciphertext> = (0..n_b)
                 .into_par_iter()
                 .map(|k| {
-                    let ids: Vec<u64> = (r0..r0 + rows).map(|r| (r * n_b + k) as u64).collect();
+                    // Fill every lane (repeating the last row): an empty lane would
+                    // hold keystream values that expose the filter
+                    let ids: Vec<u64> = (r0..r0 + lanes)
+                        .map(|r| (r.min(m1 * h - 1) * n_b + k) as u64)
+                        .collect();
                     index_ct(&ids)
                 })
                 .collect::<Result<_>>()?;
             t_transcipher += t0.elapsed().as_secs_f64();
             let t0 = Instant::now();
-            let e_r = fhe.lookup(&ctx, &e_b, &selector, rows)?;
+            let e_r = fhe.lookup(&ctx, &e_b, &selector)?;
             t_cmux_sim += t0.elapsed().as_secs_f64();
             result_size_bytes += e_r.to_bytes().len();
             eprintln!("[psi-alt] [cmux] E_R bytes={} (E_B bytes={})", e_r.to_bytes().len(), e_b[0].to_bytes().len());

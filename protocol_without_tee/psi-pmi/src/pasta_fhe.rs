@@ -46,9 +46,11 @@ pub trait PastaFhe {
     ) -> Result<Self::Ct>;
     // Evaluate the threshold "AND all" circuit over the given ciphertexts
     fn eval_and_all(&self, ctx: &Self::Ctx, cts: &[Self::Ct], n_parties: usize) -> Result<Self::Ct>;
-    // One-hot homomorphic lookup: see `PastaBfv::lookup_onehot`
-    fn lookup(&self, ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct], rows: usize) -> Result<Self::Ct>;
-    // Decrypt slot 0 of the first `rows` lanes
+    // Homomorphic lookup with one-hot selectors; needs no secret key
+    fn lookup(&self, ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct]) -> Result<Self::Ct>;
+    // Encrypted mask that keeps the message slots and zeroes the rest
+    fn lane_mask(&self, ctx: &Self::Ctx) -> Result<Self::Ct>;
+    // Result bit of each of the first `rows` lanes
     fn decrypt_rows(&self, ctx: &Self::Ctx, ct: &Self::Ct, rows: usize) -> Result<Vec<bool>>;
     // Decrypt the ciphertext into `num_bits` boolean bits
     fn decrypt_bits(&self, ctx: &Self::Ctx, ct: &Self::Ct, num_bits: usize) -> Result<Vec<bool>>;
@@ -111,12 +113,34 @@ impl PastaFhe for TransievePasta {
         ctx.evaluate_sop(cts, &circuit)
     }
 
-    fn lookup(&self, ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct], rows: usize) -> Result<Self::Ct> {
-        ctx.lookup_onehot(table, selector, rows)
+    fn lookup(&self, _ctx: &Self::Ctx, table: &[Self::Ct], selector: &[Self::Ct]) -> Result<Self::Ct> {
+        anyhow::ensure!(!table.is_empty() && table.len() == selector.len(), "bad lookup shape");
+        // sum_k table[k] * selector[k], not relinearized (3 parts, still decryptable)
+        let mut acc = &table[0] * &selector[0];
+        for (b, a) in table.iter().zip(selector).skip(1) {
+            acc += &(b * a);
+        }
+        Ok(acc)
+    }
+
+    fn lane_mask(&self, ctx: &Self::Ctx) -> Result<Self::Ct> {
+        // pack_key writes its two inputs into every lane: ones below, zeros elsewhere
+        let t = self.params.t;
+        ctx.pack_key(&vec![1u64; t], &vec![0u64; t])
     }
 
     fn decrypt_rows(&self, ctx: &Self::Ctx, ct: &Self::Ct, rows: usize) -> Result<Vec<bool>> {
-        ctx.decrypt_lane_bits(ct, &vec![1; rows])
+        let t = self.params.t;
+        anyhow::ensure!(rows <= ctx.lanes(), "too many rows");
+        // Only the selected slot of each lane can be non-zero: it is the result
+        let slots = ctx.unpack(ct)?;
+        (0..rows)
+            .map(|r| {
+                let sum: u64 = slots[r * 2 * t..r * 2 * t + t].iter().sum();
+                anyhow::ensure!(sum <= 1, "lookup decrypted to an invalid value");
+                Ok(sum == 1)
+            })
+            .collect()
     }
 
     fn decrypt_bits(&self, ctx: &Self::Ctx, ct: &Self::Ct, num_bits: usize) -> Result<Vec<bool>> {

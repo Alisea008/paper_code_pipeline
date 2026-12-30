@@ -1,0 +1,48 @@
+--- a/src/cipher/bfv/pasta.rs
++++ b/src/cipher/bfv/pasta.rs
+@@ -665,6 +665,45 @@
+             self.or_tree(term_cts)
+         }
+ 
++        /// Homomorphic table lookup with one-hot selectors (needs only rk and ek).
++        /// `table[k]` holds table block k replicated in every lane; lane r of
++        /// `selector[k]` holds block k of the one-hot vector of row r.
++        /// Slot 0 of lane r < `rows` gets table[index_r]; all other slots are 0.
++        pub fn lookup_onehot(
++            &self,
++            table: &[Ciphertext],
++            selector: &[Ciphertext],
++            rows: usize,
++        ) -> Result<Ciphertext> {
++            let t = self.params.t;
++            anyhow::ensure!(t.is_power_of_two(), "t must be a power of two");
++            anyhow::ensure!(
++                !table.is_empty() && table.len() == selector.len() && rows <= self.lanes,
++                "bad lookup shape"
++            );
++            let mut acc = &table[0] * &selector[0];
++            for (b, a) in table.iter().zip(selector).skip(1) {
++                acc += &(b * a);
++            }
++            self.rk.relinearizes(&mut acc).map_err(anyize)?;
++            // Zero the upper half of each lane, then sum the t slots into slot 0
++            let mut acc = &acc * &self.lane_mask;
++            let mut step = 1;
++            while step < t {
++                // Composed from the baby-step and giant-step keys already present
++                let giant = self.rotl(&acc, step / self.t1 * self.t1)?;
++                let rotated = self.rotl(&giant, step % self.t1)?;
++                acc += &rotated;
++                step *= 2;
++            }
++            // Drop partial sums: they would reveal parts of the table
++            let mut keep = vec![0u64; self.degree];
++            for r in 0..rows {
++                keep[r * self.seg] = 1;
++            }
++            Ok(&acc * &self.encode_slots(&keep)?)
++        }
++
+         pub fn decrypt_bits(&self, ct: &Ciphertext, n: usize) -> Result<Vec<bool>> {
+             self.decrypt_lane_bits(ct, &[n])
+         }

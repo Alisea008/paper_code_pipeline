@@ -6,14 +6,15 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 
-use psi_pmi::psi::{run_e2e_pasta, DataOwnerInput, E2eConfig, E2eResult};
-use transieve::cipher::bfv::pasta::PASTA3;
+use psi_pmi::psi::{DataOwnerInput, E2eConfig, E2eResult};
+use psi_pmi::tfhe_psi::run_e2e_cipher;
+use transieve::cipher::CipherSpec;
 
 #[derive(Clone)]
 struct BenchConfig {
     n: usize, u: usize, n_bits: usize, hash_k: usize,
     degree: Option<usize>, runs: usize, set_size: usize, overlap: usize,
-    out: PathBuf, append: bool,
+    out: PathBuf, append: bool, cipher: CipherSpec,
 }
 
 impl Default for BenchConfig {
@@ -22,6 +23,7 @@ impl Default for BenchConfig {
             n: 2, u: 4, n_bits: 128, hash_k: 3,
             degree: Some(8192), runs: 3, set_size: 10, overlap: 0,
             out: PathBuf::from("bench_results.csv"), append: false,
+            cipher: CipherSpec::parse("pasta").expect("pasta"),
         }
     }
 }
@@ -31,6 +33,8 @@ fn print_usage(prog: &str) {
         "Usage: {prog} [OPTIONS]\n\
          \n\
          Options:\n\
+           --cipher <C>   pasta (default, BFV) | kreyvium | grain128a | aes128 | rasta\n\
+                          (TFHE boolean) | aes-shortint | rasta-shortint (TFHE shortint)\n\
            --n <N>        Number of data owners (default: 2)\n\
            --u <U>        Hash families / OT choices (default: 4)\n\
            --n-bits <B>   Bloom filter bits (default: 128). Multi-block if > 128\n\
@@ -85,6 +89,13 @@ fn parse_args() -> BenchConfig {
                         cfg.overlap = take(&mut i, other).parse().expect("--overlap");
                         overlap_set = true;
                     }
+                    "--cipher" => {
+                        let name = take(&mut i, other);
+                        cfg.cipher = CipherSpec::parse(&name).unwrap_or_else(|| {
+                            eprintln!("error: unknown cipher {name}");
+                            process::exit(1);
+                        });
+                    }
                     "--out" => cfg.out = PathBuf::from(take(&mut i, other)),
                     _ => {
                         eprintln!("error: unknown argument {other}");
@@ -126,20 +137,30 @@ total_s,fhe_setup_s,pack_key_s,sim_enc_s,ot_s,transcipher_s,eval_and_s,tee_s,\
 ct_size_bytes,m_sigma_len,comm_total_bytes,\
 expected_intersection_size,found_intersection_size,false_positives,false_negatives,match";
 
+fn backend_label(cfg: &BenchConfig) -> String {
+    match cfg.cipher {
+        CipherSpec::Bfv(_) => "bfv+pasta3".to_string(),
+        c => format!("tfhe-{}+{}", c.backend(), c.slug()),
+    }
+}
+
 fn degree_label(cfg: &BenchConfig) -> String {
+    if !matches!(cfg.cipher, CipherSpec::Bfv(_)) {
+        return "-".to_string();
+    }
     match cfg.degree { Some(d) => d.to_string(), None => "secure".to_string() }
 }
 
 fn write_run(w: &mut impl Write, run: usize, cfg: &BenchConfig, r: &E2eResult) -> std::io::Result<()> {
     let matched = r.false_positives == 0 && r.false_negatives == 0;
     writeln!(w,
-        "{run},{n},{u},{n_bits},{nb},{hash_k},{deg},{set_size},{overlap},bfv+pasta3,\
+        "{run},{n},{u},{n_bits},{nb},{hash_k},{deg},{set_size},{overlap},{backend},\
          {total:.6},{fhe:.6},{pack:.6},{sim:.6},{ot:.6},{trans:.6},{and:.6},{tee:.6},\
          {ct},{msig},{comm},\
          {exp},{found},{fp},{fn},{matched}",
         n = cfg.n, u = cfg.u, n_bits = cfg.n_bits, nb = r.comm.num_blocks,
         hash_k = cfg.hash_k, deg = degree_label(cfg),
-        set_size = cfg.set_size, overlap = cfg.overlap,
+        set_size = cfg.set_size, overlap = cfg.overlap, backend = backend_label(cfg),
         total = r.timings.total_s, fhe = r.timings.fhe_setup_s,
         pack = r.timings.pack_key_s, sim = r.timings.sim_enc_s,
         ot = r.timings.ot_s, trans = r.timings.transcipher_s,
@@ -153,11 +174,12 @@ fn write_run(w: &mut impl Write, run: usize, cfg: &BenchConfig, r: &E2eResult) -
 
 fn write_failed(w: &mut impl Write, run: usize, cfg: &BenchConfig) -> std::io::Result<()> {
     writeln!(w,
-        "{run},{n},{u},{n_bits},,,{hash_k},{deg},{set_size},{overlap},bfv+pasta3,\
+        "{run},{n},{u},{n_bits},,,{hash_k},{deg},{set_size},{overlap},{backend},\
          FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,FAILED,\
          ,,,,,,,",
         n = cfg.n, u = cfg.u, n_bits = cfg.n_bits, hash_k = cfg.hash_k,
         deg = degree_label(cfg), set_size = cfg.set_size, overlap = cfg.overlap,
+        backend = backend_label(cfg),
     )
 }
 
@@ -208,12 +230,11 @@ fn main() -> anyhow::Result<()> {
     if cfg.n < 2 { anyhow::bail!("--n must be >= 2"); }
     if cfg.u < 1 { anyhow::bail!("--u must be >= 1"); }
 
-    let num_blocks = (cfg.n_bits + PASTA3.t - 1) / PASTA3.t;
+    let block_bits = cfg.cipher.block_bits();
     eprintln!(
-        "[bench] n_bits={} -> {} block(s) of {} bits each",
-        cfg.n_bits, num_blocks, PASTA3.t
+        "[bench] cipher={} n_bits={} -> {} block(s) of {} bits each",
+        backend_label(&cfg), cfg.n_bits, cfg.n_bits.div_ceil(block_bits), block_bits
     );
-    
 
     let write_header = !cfg.append || !cfg.out.exists();
     let file = if cfg.append {
@@ -236,7 +257,7 @@ fn main() -> anyhow::Result<()> {
             u: cfg.u, n_bits: cfg.n_bits, hash_k: cfg.hash_k,
             seeds: (0..cfg.u).map(|i| seed((i as u8).wrapping_add(1))).collect(),
         };
-        match run_e2e_pasta(PASTA3, cfg.degree, &e2e_cfg, inputs) {
+        match run_e2e_cipher(cfg.cipher, cfg.degree, &e2e_cfg, inputs) {
             Ok(r) => {
                 write_run(&mut w, run, &cfg, &r)?;
                 w.flush()?;

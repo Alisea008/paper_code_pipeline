@@ -9,3 +9,7 @@
   S from the TEE and to run parties as processes.
 - **Noise.** The 0/1 check on decrypted slots catches exhausted noise with high probability;
   it is not a noise budget measurement.
+- **Other ciphers.** `aes128.rs` and `dasta.rs` for BFV are empty in Transieve, and BFV Rasta
+  is not wired in. They are not offered.
+- **TFHE verification.** All six ciphers were run end to end only with reduced, insecure toy
+  parameters (logic check). Run the tests with the real parameters on target hardware.

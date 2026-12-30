@@ -75,6 +75,24 @@ pub fn output_key(k_sym: &[u8]) -> [u8; 32] {
     shake32(&[b"PSI-PMI/v2/out/key", k_sym])
 }
 
+/// Chiave (a bit) dei cifrari TFHE. Transieve fissa IV/nonce/contatore a zero,
+/// quindi l'unicita' del keystream e' data da una chiave diversa per
+/// (sessione, parte, famiglia).
+pub fn stream_key_bits(k_sym: &[u8], sid: &Sid, party: usize, family: usize, n: usize) -> Vec<bool> {
+    let mut h = Shake256::default();
+    h.update(b"PSI-PMI/v2/stream/key");
+    h.update(&(k_sym.len() as u64).to_le_bytes());
+    h.update(k_sym);
+    h.update(sid);
+    h.update(&(party as u64).to_le_bytes());
+    h.update(&(family as u64).to_le_bytes());
+    let mut buf = vec![0u8; n.div_ceil(8)];
+    h.finalize_xof().read(&mut buf);
+    let bits = (0..n).map(|i| (buf[i / 8] >> (i % 8)) & 1 == 1).collect();
+    buf.zeroize();
+    bits
+}
+
 /// Nonce PASTA legato a sessione, parte e famiglia hash.
 pub fn pasta_nonce(sid: &Sid, party: usize, family: usize) -> [u64; 2] {
     let h = shake32(&[

@@ -15,6 +15,12 @@ its key, `T` and OT ciphertexts have arrived and σ is known.
 The receive loop uses `rayon::in_place_scope`, so it never blocks a pool worker that a DO
 thread needs.
 
+## Backends
+
+`tee::Tee<B>` holds every protocol check; `B: TeeBackend` only fingerprints and decrypts.
+`Tee1Pasta = Tee<PastaBackend>`. The TFHE path (`tfhe_psi`) collects all messages first and
+then transciphers the parties in parallel; setup still overlaps with the data owners' work.
+
 ## Limits
 
 - Channels are in-process `mpsc`: no serialisation, encryption or authentication.

@@ -50,6 +50,35 @@ More detail: [ARCHITECTURE](docs/ARCHITECTURE.md), [PROTOCOL](docs/PROTOCOL.md),
 
 ---
 
+## Ciphers and FHE backends
+
+| `--cipher` | FHE backend | Notes | Test |
+|------------|-------------|-------|------|
+| `pasta` (default) | BFV (`fhe`) | PASTA-3, SIMD | run by default |
+| `kreyvium` | TFHE boolean | | run by default |
+| `grain128a` | TFHE boolean | | run by default |
+| `aes128` | TFHE boolean | | `#[ignore]` |
+| `rasta` | TFHE boolean | very slow: dense 525-bit linear layers | `#[ignore]` |
+| `aes-shortint` | TFHE shortint | | `#[ignore]` |
+| `rasta-shortint` | TFHE shortint | | `#[ignore]` |
+
+```bash
+cargo run --release --example bench_e2e -- --cipher kreyvium --n-bits 16 --hash-k 1 --runs 1
+```
+
+From code: `tfhe_psi::run_e2e_cipher(CipherSpec, force_degree, cfg, inputs)`.
+
+TFHE backends use one ciphertext per filter bit, so cost grows linearly with `n * n_bits`
+and large filters are not practical. `--degree` is ignored (CSV shows `-`). Parameters are
+the `tfhe` 0.8 defaults used by Transieve.
+
+Transieve's TFHE ciphers have a fixed IV/nonce, so the protocol derives a different key for
+every (session, party, family) and encrypts the one for family σ inside the TEE.
+
+A `n_bits` this small gives many Bloom false positives (`match=false` in the CSV is then expected).
+
+---
+
 ## Crates and modules
 
 | Module       | Responsibility                                                                                  |
@@ -60,6 +89,7 @@ More detail: [ARCHITECTURE](docs/ARCHITECTURE.md), [PROTOCOL](docs/PROTOCOL.md),
 | `sim`        | ChaCha20-Poly1305 SIM + PASTA-3-shaped multi-block keystream encryption (`pasta_sim::enc_blocks`) |
 | `psi`        | End-to-end orchestration (`run_e2e_pasta`), multi-block pipeline, timings, comm cost            |
 | `attest`     | `Attestation` trait and `MockAttestation` (no hardware guarantee)                               |
+| `tfhe_psi`   | TFHE boolean / shortint backends and `run_e2e_cipher`                                           |
 | `net`        | Messages exchanged between party threads                                                       |
 | `sig`        | Ed25519 signer/verifier trait wrappers                                                          |
 | `tee`        | `Tee1Pasta`: anti-replay by `sid`, host input gating, signature verification, decryption       |

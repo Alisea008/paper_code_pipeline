@@ -10,6 +10,12 @@ Semi-honest DOs. Semi-honest TTP that samples σ uniformly and does not collude 
   keys. Whoever can transcipher can also decrypt every intermediate ciphertext.
 - **Network.** In-process channels.
 
+## TFHE backends
+The client key is held only by the TEE backend; S works with the server key, so S cannot
+decrypt (for shortint, Transieve's key struct also needs a client key: S gets a fresh,
+unrelated one). The TEE and attestation remain simulated, and the TEE still receives every
+`k_sym`.
+
 ## Who sees what, even with a real TEE
 - The backend has no public-key encryption of the PASTA key: every DO's `k_sym` goes to the
   key holder (TEE). A party holding the TEE's inputs and a DO's OT output can read that DO's

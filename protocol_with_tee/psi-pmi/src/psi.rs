@@ -97,17 +97,17 @@ pub struct E2eResult {
 // Parametri e validazione
 // -------------------------------------------------------------------------
 
-fn validate(params: PastaParams, cfg: &E2eConfig, inputs: &[DataOwnerInput]) -> Result<()> {
+pub(crate) fn validate(cfg: &E2eConfig, inputs: &[DataOwnerInput]) -> Result<()> {
     let bad = |m: &str| Err(Error::Invalid(m.into()));
     if inputs.len() < 2 { return bad("at least 2 data owners are required"); }
     if cfg.u == 0 || cfg.u != cfg.seeds.len() { return bad("u must be >= 1 and equal seeds.len()"); }
     if cfg.hash_k == 0 { return bad("hash_k must be >= 1"); }
-    if cfg.n_bits == 0 || params.t == 0 { return bad("n_bits and t must be >= 1"); }
+    if cfg.n_bits == 0 { return bad("n_bits must be >= 1"); }
     if inputs.iter().any(|d| d.k_sym.len() != 32) { return bad("k_sym must be 32 bytes"); }
     Ok(())
 }
 
-fn ot_context(sid: &Sid, party: usize) -> Vec<u8> {
+pub(crate) fn ot_context(sid: &Sid, party: usize) -> Vec<u8> {
     [sid.as_slice(), &(party as u64).to_le_bytes()].concat()
 }
 
@@ -115,7 +115,7 @@ fn ot_context(sid: &Sid, party: usize) -> Vec<u8> {
 // Ruolo: TTP
 // -------------------------------------------------------------------------
 
-fn run_ttp(
+pub(crate) fn run_ttp(
     ttp: Ttp,
     sid: Sid,
     u: usize,
@@ -149,21 +149,22 @@ fn run_ttp(
 // -------------------------------------------------------------------------
 
 /// Cosa serve a DO_1 per consegnare il proprio input al TEE.
-struct Do1Role<'a> {
-    quote_rx: Receiver<Vec<u8>>,
-    attestation: &'a dyn Attestation,
-    ttp_vk: Vec<u8>,
-    s1_vk: Vec<u8>,
+pub(crate) struct Do1Role<'a> {
+    pub(crate) quote_rx: Receiver<Vec<u8>>,
+    pub(crate) attestation: &'a dyn Attestation,
+    pub(crate) ttp_vk: Vec<u8>,
+    pub(crate) s1_vk: Vec<u8>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_data_owner(
+pub(crate) fn run_data_owner(
     party: usize,
     input: &DataOwnerInput,
     sid: Sid,
     hashes: &HashFamilies,
     n_bits: usize,
-    params: PastaParams,
+    // (parte, famiglia, bit del filtro) -> cifrato simmetrico.
+    encrypt: &(dyn Fn(usize, usize, &[u8]) -> Vec<u8> + Sync),
     to_ttp: Sender<ToTtp>,
     from_ttp: Receiver<Vec<u8>>,
     to_server: Sender<ToServer>,
@@ -187,8 +188,7 @@ fn run_data_owner(
                 bloom.insert(x, hashes.get(hu));
             }
             let mut bits = bloom.to_bit_slots();
-            let nonce = pasta_nonce(&sid, party, hu);
-            let ct = pasta_sim::enc_blocks(&bits, &input.k_sym, nonce, params).concat();
+            let ct = encrypt(party, hu, &bits);
             bits.zeroize();
             ct
         })
@@ -293,6 +293,77 @@ fn run_party_job(
 }
 
 // -------------------------------------------------------------------------
+// Verifica e costi, comuni a tutti i backend
+// -------------------------------------------------------------------------
+
+type Outcome = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize);
+
+/// Solo simulazione: confronta l'output con gli insiemi in chiaro.
+/// Restituisce (attesa, trovata, falsi positivi, falsi negativi).
+pub(crate) fn intersections(inputs: &[DataOwnerInput], out: &[(Vec<u8>, [u8; 32])]) -> Outcome {
+    let all_sets: Vec<HashSet<&Vec<u8>>> =
+        inputs.iter().map(|d| d.elements.iter().collect()).collect();
+    let expected: Vec<Vec<u8>> = inputs[0]
+        .elements
+        .iter()
+        .filter(|x| all_sets.iter().all(|s| s.contains(x)))
+        .cloned()
+        .collect();
+    let found: Vec<Vec<u8>> = out
+        .iter()
+        .filter(|(_, tok)| *tok != [0u8; 32])
+        .map(|(x, _)| x.clone())
+        .collect();
+    let e: HashSet<&Vec<u8>> = expected.iter().collect();
+    let f: HashSet<&Vec<u8>> = found.iter().collect();
+    let (fp, fneg) = (f.difference(&e).count(), e.difference(&f).count());
+    (expected, found, fp, fneg)
+}
+
+pub(crate) struct CommInput {
+    pub n: usize,
+    pub u: usize,
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub m_sigma_len: usize,
+    pub message_len: usize,
+    pub ct_size_bytes: usize,
+    pub key_bytes: usize,
+    pub d1_bytes: usize,
+    pub sealed_len: usize,
+}
+
+/// Costi di comunicazione (chiavi di valutazione escluse).
+pub(crate) fn comm_cost(c: CommInput) -> E2eCommCost {
+    let do_to_ttp = (c.u - 1) * 32 + 32;
+    let ttp_to_do = 32;
+    let ttp_to_s = 32 + 64; // T + firma
+    let do_to_s = c.u * (c.message_len + crate::ot::TAG_BITS / 8);
+    let total_bytes = c.n * (do_to_ttp + ttp_to_do + ttp_to_s + do_to_s + 32 + c.key_bytes)
+        + (8 + 64) // sigma firmato
+        + c.ct_size_bytes // S -> S1
+        + c.ct_size_bytes + 64 // S1 -> TEE
+        + c.d1_bytes
+        + c.sealed_len;
+    E2eCommCost {
+        num_blocks: c.num_blocks,
+        block_size_bytes: c.block_size,
+        ct_size_bytes: c.ct_size_bytes,
+        m_sigma_len: c.m_sigma_len,
+        do_to_ttp_bytes_per_party: do_to_ttp,
+        ttp_to_do_bytes_per_party: ttp_to_do,
+        ttp_to_s_bytes_per_party: ttp_to_s,
+        do_to_s_bytes_per_party: do_to_s,
+        s_to_s1_bytes_per_party: c.ct_size_bytes,
+        s1_to_tee_bytes: c.ct_size_bytes + 64,
+        fhe_key_bytes_per_party: c.key_bytes,
+        do1_to_tee_bytes: c.d1_bytes,
+        tee_to_do1_bytes: c.sealed_len,
+        total_bytes,
+    }
+}
+
+// -------------------------------------------------------------------------
 // Orchestrazione
 // -------------------------------------------------------------------------
 
@@ -302,7 +373,7 @@ pub fn run_e2e_pasta(
     cfg: &E2eConfig,
     do_inputs: Vec<DataOwnerInput>,
 ) -> Result<E2eResult> {
-    validate(params, cfg, &do_inputs)?;
+    validate(cfg, &do_inputs)?;
     let n = do_inputs.len();
     let u = cfg.u;
     let num_blocks = cfg.n_bits.div_ceil(params.t);
@@ -333,6 +404,11 @@ pub fn run_e2e_pasta(
     let fhe = TransievePasta { params, force_degree };
     let inputs = &do_inputs;
     let hashes_ref = &hashes;
+    let encrypt = |party: usize, family: usize, bits: &[u8]| {
+        let nonce = pasta_nonce(&sid, party, family);
+        pasta_sim::enc_blocks(bits, &inputs[party].k_sym, nonce, params).concat()
+    };
+    let encrypt_ref = &encrypt;
 
     std::thread::scope(|scope| -> Result<E2eResult> {
         // I canali vivono in questa closure: se S fallisce vengono chiusi e
@@ -354,7 +430,7 @@ pub fn run_e2e_pasta(
             let (to_ttp, to_server, role) = (ttp_tx.clone(), server_tx.clone(), do1.take());
             owners.push(scope.spawn(move || {
                 run_data_owner(
-                    party, input, sid, hashes_ref, cfg.n_bits, params,
+                    party, input, sid, hashes_ref, cfg.n_bits, encrypt_ref,
                     to_ttp, pk0_rx, to_server, role,
                 )
             }));
@@ -480,53 +556,15 @@ pub fn run_e2e_pasta(
         let out: Vec<(Vec<u8>, [u8; 32])> =
             inputs[0].elements.iter().cloned().zip(tokens).collect();
 
-        // --- Verifica (solo simulazione: confronta con gli insiemi in chiaro)
-        let all_sets: Vec<HashSet<&Vec<u8>>> =
-            inputs.iter().map(|d| d.elements.iter().collect()).collect();
-        let expected: Vec<Vec<u8>> = inputs[0]
-            .elements
-            .iter()
-            .filter(|x| all_sets.iter().all(|s| s.contains(x)))
-            .cloned()
-            .collect();
-        let found: Vec<Vec<u8>> = out
-            .iter()
-            .filter(|(_, tok)| *tok != [0u8; 32])
-            .map(|(x, _)| x.clone())
-            .collect();
-        let expected_set: HashSet<&Vec<u8>> = expected.iter().collect();
-        let found_set: HashSet<&Vec<u8>> = found.iter().collect();
-        let false_positives = found_set.difference(&expected_set).count();
-        let false_negatives = expected_set.difference(&found_set).count();
+        let (expected, found, false_positives, false_negatives) = intersections(inputs, &out);
 
         // --- Costi di comunicazione (chiavi di valutazione escluse) --------
         let ct_size_bytes: usize = e_b.iter().map(|c| c.to_bytes().len()).sum();
-        let do_to_ttp = (u - 1) * 32 + 32;
-        let ttp_to_do = 32;
-        let ttp_to_s = 32 + 64; // T + firma
-        let do_to_s = u * (num_blocks * block_size + crate::ot::TAG_BITS / 8);
-        let total_bytes = n * (do_to_ttp + ttp_to_do + ttp_to_s + do_to_s + 32 + key_bytes)
-            + (8 + 64) // sigma firmato
-            + ct_size_bytes // S -> S1
-            + ct_size_bytes + 64 // S1 -> TEE
-            + d1_bytes
-            + sealed.len();
-        let comm = E2eCommCost {
-            num_blocks,
-            block_size_bytes: block_size,
-            ct_size_bytes,
-            m_sigma_len,
-            do_to_ttp_bytes_per_party: do_to_ttp,
-            ttp_to_do_bytes_per_party: ttp_to_do,
-            ttp_to_s_bytes_per_party: ttp_to_s,
-            do_to_s_bytes_per_party: do_to_s,
-            s_to_s1_bytes_per_party: ct_size_bytes,
-            s1_to_tee_bytes: ct_size_bytes + 64,
-            fhe_key_bytes_per_party: key_bytes,
-            do1_to_tee_bytes: d1_bytes,
-            tee_to_do1_bytes: sealed.len(),
-            total_bytes,
-        };
+        let comm = comm_cost(CommInput {
+            n, u, num_blocks, block_size, m_sigma_len,
+            message_len: num_blocks * block_size,
+            ct_size_bytes, key_bytes, d1_bytes, sealed_len: sealed.len(),
+        });
 
         let total_s = t_run.elapsed().as_secs_f64();
         eprintln!(

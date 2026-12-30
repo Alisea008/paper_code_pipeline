@@ -33,9 +33,47 @@ impl Drop for TeeHostInputPasta {
     }
 }
 
-pub struct Tee1Pasta {
+/// La parte del TEE che dipende dallo schema FHE: fingerprint e decifratura di
+/// E_B. Tutti i controlli di protocollo stanno in [`Tee`], comuni ai backend.
+pub trait TeeBackend {
+    type Ct;
+    fn fingerprint(&self, e_b: &[Self::Ct]) -> Result<Vec<u8>>;
+    /// Deve rifiutare un numero di ciphertext incoerente con `n_bits`.
+    fn decrypt(&self, e_b: &[Self::Ct], n_bits: usize) -> Result<Vec<bool>>;
+}
+
+/// BFV + PASTA-3.
+pub struct PastaBackend {
     ctx: transieve::cipher::bfv::pasta::PastaBfv,
     fhe: TransievePasta,
+}
+
+impl TeeBackend for PastaBackend {
+    type Ct = Ciphertext;
+
+    fn fingerprint(&self, e_b: &[Ciphertext]) -> Result<Vec<u8>> {
+        Ok(ct_fingerprint_multi(e_b))
+    }
+
+    fn decrypt(&self, e_b: &[Ciphertext], n_bits: usize) -> Result<Vec<bool>> {
+        let (fhe, ctx) = (&self.fhe, &self.ctx);
+        let per_group = ctx.lanes() * fhe.params.t;
+        if e_b.len() != n_bits.div_ceil(per_group) {
+            return Err(Error::TeeAbort(format!(
+                "expected {} ciphertext groups, got {}", n_bits.div_ceil(per_group), e_b.len()
+            )));
+        }
+        let groups = e_b
+            .par_iter()
+            .enumerate()
+            .map(|(g, ct)| fhe.decrypt_bits(ctx, ct, per_group.min(n_bits - g * per_group)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(groups.concat())
+    }
+}
+
+pub struct Tee<B: TeeBackend> {
+    backend: B,
     ttp_verifier: Box<dyn Verifier>,
     s1_verifier: Box<dyn Verifier>,
     host_input: Option<TeeHostInputPasta>,
@@ -43,16 +81,34 @@ pub struct Tee1Pasta {
     used_sids: HashSet<Sid>,
 }
 
-impl Tee1Pasta {
+pub type Tee1Pasta = Tee<PastaBackend>;
+
+impl Tee<PastaBackend> {
     pub fn new(
         ctx: transieve::cipher::bfv::pasta::PastaBfv,
         fhe: TransievePasta,
         ttp_verifier: Box<dyn Verifier>,
         s1_verifier: Box<dyn Verifier>,
     ) -> Self {
+        Self::with_backend(PastaBackend { ctx, fhe }, ttp_verifier, s1_verifier)
+    }
+
+    pub fn ctx(&self) -> &transieve::cipher::bfv::pasta::PastaBfv {
+        &self.backend.ctx
+    }
+    pub fn fhe(&self) -> &TransievePasta {
+        &self.backend.fhe
+    }
+}
+
+impl<B: TeeBackend> Tee<B> {
+    pub fn with_backend(
+        backend: B,
+        ttp_verifier: Box<dyn Verifier>,
+        s1_verifier: Box<dyn Verifier>,
+    ) -> Self {
         Self {
-            ctx,
-            fhe,
+            backend,
             ttp_verifier,
             s1_verifier,
             host_input: None,
@@ -61,11 +117,8 @@ impl Tee1Pasta {
         }
     }
 
-    pub fn ctx(&self) -> &transieve::cipher::bfv::pasta::PastaBfv {
-        &self.ctx
-    }
-    pub fn fhe(&self) -> &TransievePasta {
-        &self.fhe
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
 
     /// Quote che lega la sessione alle chiavi di verifica fissate in questo TEE.
@@ -109,11 +162,11 @@ impl Tee1Pasta {
     /// DO_1 (un token per elemento di D1', nello stesso ordine): l'host non
     /// vede ne' gli elementi ne' l'esito. Il sid e lo stato sono consumati
     /// solo se l'intera valutazione riesce.
-    pub fn process_eval(&mut self, sid: &Sid, e_b: &[Ciphertext], sig: &[u8]) -> Result<Vec<u8>> {
+    pub fn process_eval(&mut self, sid: &Sid, e_b: &[B::Ct], sig: &[u8]) -> Result<Vec<u8>> {
         if self.used_sids.contains(sid) {
             return Err(Error::TeeAbort("sid already used".into()));
         }
-        let fp = ct_fingerprint_multi(e_b);
+        let fp = self.backend.fingerprint(e_b)?;
         if !self.s1_verifier.verify(&eval_msg(sid, &fp), sig) {
             return Err(Error::TeeAbort("bad S1 signature on Eval".into()));
         }
@@ -131,19 +184,8 @@ impl Tee1Pasta {
             return Err(Error::TeeAbort("sigma out of range".into()));
         }
 
-        let (fhe, ctx, n_bits) = (&self.fhe, &self.ctx, host.n_bits);
-        let per_group = ctx.lanes() * fhe.params.t;
-        if e_b.len() != n_bits.div_ceil(per_group) {
-            return Err(Error::TeeAbort(format!(
-                "expected {} ciphertext groups, got {}", n_bits.div_ceil(per_group), e_b.len()
-            )));
-        }
-        let groups = e_b
-            .par_iter()
-            .enumerate()
-            .map(|(g, ct)| fhe.decrypt_bits(ctx, ct, per_group.min(n_bits - g * per_group)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let b_bits = groups.concat();
+        let n_bits = host.n_bits;
+        let b_bits = self.backend.decrypt(e_b, n_bits)?;
 
         let family = host.hashes.get(sigma);
         let key = d1_key(&host.k_sym);

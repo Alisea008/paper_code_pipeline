@@ -7,6 +7,7 @@ pub mod psi;
 pub mod sig;
 pub mod sim;
 pub mod tee;
+pub mod tfhe_psi;
 pub mod ttp;
 pub mod types;
 

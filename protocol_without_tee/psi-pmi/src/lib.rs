@@ -6,6 +6,7 @@ pub mod pasta_fhe;
 pub mod psi;
 pub mod sig;
 pub mod sim;
+pub mod tc;
 pub mod tee;
 pub mod ttp;
 pub mod types;
